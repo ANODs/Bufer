@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: wss://bufer.timoshkin.dev ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Буфер</title>
+<meta name="description" content="Временный буфер обмена между вашими устройствами: текст и файлы напрямую, без хранения.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo"></span>Буфер</div>
+  <div class="devices" id="devices"></div>
+  <button class="ghost" id="pairBtn" type="button">Подключить устройство</button>
+</header>
+
+<main>
+  <section class="pair glass" id="pair">
+    <div class="qr" id="qr"></div>
+    <div class="pair-text">
+      <h1>Откройте эту ссылку на другом устройстве</h1>
+      <p class="muted">Или наведите камеру телефона на код. Текст и файлы пойдут напрямую между устройствами, а если напрямую не выйдет, то через ретранслятор Cloudflare. Всё зашифровано ключом из ссылки, на сервере ничего не хранится.</p>
+      <div class="link-row">
+        <input id="link" readonly aria-label="Ссылка на комнату">
+        <button class="main" id="copyLink" type="button">Скопировать</button>
+      </div>
+      <div class="code-row">
+        <span class="muted">Код комнаты:</span> <b id="code"></b>
+      </div>
+      <form class="join-row" id="joinForm">
+        <input id="joinInput" placeholder="Код или ссылка другой комнаты" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="ghost" type="submit">Войти</button>
+        <button class="ghost" id="newRoom" type="button">Новая комната</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="compose glass" id="compose">
+    <textarea id="text" rows="3" placeholder="Текст, ссылка или файл: вставьте (⌘V / Ctrl+V) или перетащите сюда"></textarea>
+    <div class="compose-row">
+      <label class="ghost file-btn">Файлы<input type="file" id="fileInput" multiple hidden></label>
+      <button class="ghost" id="pasteBtn" type="button">Вставить из буфера</button>
+      <span class="spacer"></span>
+      <span class="muted hint" id="hint"></span>
+      <button class="main" id="sendBtn" type="button">Отправить</button>
+    </div>
+  </section>
+
+  <section class="feed" id="feed"></section>
+  <p class="empty muted" id="empty">Здесь появится всё, что вы отправите или получите. История живёт только в этой вкладке.</p>
+</main>
+
+<div class="drop" id="drop"><div>Отпустите, чтобы отправить</div></div>
+<div class="toast" id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

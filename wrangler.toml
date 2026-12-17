@@ -1,0 +1,25 @@
+# Буфер — временный буфер обмена между устройствами. Выкладка: npx wrangler deploy
+# Страница — статические файлы из public/, комнаты — Durable Object (src/worker.js).
+name = "bufer"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+preview_urls = false
+# свой домен: Cloudflare сам заводит запись DNS и сертификат
+routes = [{ pattern = "bufer.timoshkin.dev", custom_domain = true }]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+# страницы, которым можно в комнаты, через пробел; localhost разрешён всегда
+ORIGINS = "https://bufer.timoshkin.dev"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
