@@ -8,7 +8,8 @@
 // только шум. Страница лежит на GitHub Pages, так что открывается, даже если Cloudflare режут:
 // тогда работает прямой путь, а без ретранслятора.
 
-import { qrSvg } from './qr.js';
+import { qrSvg } from './qr.js?v=3';
+import { createDrop, parseGh } from './gh.js?v=3';
 
 const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
 // Ретранслятор: свой адрес, если страницу отдаёт сам воркер (локально, workers.dev), иначе воркер на workers.dev.
@@ -22,6 +23,7 @@ const WS_CHUNK = 192 * 1024;    // кусок через ретранслято�
 const DC_HIGH = 4 * 1024 * 1024;
 const WS_HIGH = 2 * 1024 * 1024;
 const T_JSON = 1, T_CHUNK = 2;
+const GH_PART = 8 * 1024 * 1024; // часть файла в одном файле ящика на GitHub
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -42,7 +44,7 @@ const cleanCode = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
 function parseCode(text) {
   const s = String(text || '').trim();
   const m = /#([^#\s]+)$/.exec(s);
-  const c = cleanCode(m ? m[1] : s);
+  const c = cleanCode((m ? m[1] : s).split('&')[0]);
   return c.length >= 8 ? c.slice(0, 32) : '';
 }
 const prettyCode = (c) => c.match(/.{1,4}/g).join('-');
@@ -143,26 +145,72 @@ let rxChain = Promise.resolve();
 function receive(bytes, via) {
   const k = key;
   rxChain = rxChain.then(async () => {
-    if (k !== key || bytes.length < 12 + 18 + 16) return;
+    if (k !== key || bytes.length < 12 + 18 + 16) return false;
     let plain;
     try {
       plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: te.encode('bufer') }, k.aes, bytes.subarray(12)));
-    } catch (_) { return; } // чужое или испорченное
-    if (plain[0] !== 1) return;
+    } catch (_) { return false; } // чужое или испорченное
+    if (plain[0] !== 1) return false;
     const from = hex(plain.subarray(2, 10)), to = plain.subarray(10, 18);
-    if (from === me.id) return;
-    if (to.some((x) => x) && hex(to) !== me.id) return;
+    if (from === me.id) return false;
+    if (to.some((x) => x) && hex(to) !== me.id) return false;
     const payload = plain.subarray(18);
     if (plain[1] === T_JSON) {
       let m;
-      try { m = JSON.parse(td.decode(payload)); } catch (_) { return; }
-      if (!m || !fresh(from, m.n)) return;
-      onMessage(from, m, via === 'ws' ? 'relay' : 'mqtt');
-    } else if (plain[1] === T_CHUNK && via === 'ws') {
+      try { m = JSON.parse(td.decode(payload)); } catch (_) { return false; }
+      if (!m || !fresh(from, m.n)) return true;
+      onMessage(from, m, via === 'ws' ? 'relay' : via);
+    } else if (plain[1] === T_CHUNK && (via === 'ws' || via === 'gh')) {
       onChunk(from, payload);
     }
-  }).catch((e) => console.warn('Буфер:', e));
+    return true;
+  }).catch((e) => { console.warn('Буфер:', e); return false; });
+  return rxChain;
 }
+
+// ---------------------------------------------------------------- почтовый ящик на GitHub (gh.js)
+
+const GH_STORE = 'bufer.gh', GH_SEEN = 'bufer.ghseen';
+let ghCfg = null, ghErr = '';
+try { ghCfg = parseGh(localStorage.getItem(GH_STORE)); } catch (_) {}
+const ghSeen = (() => {
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem(GH_SEEN) || '[]'); } catch (_) {}
+  const set = new Set(Array.isArray(list) ? list : []);
+  return {
+    has: (x) => set.has(x),
+    add(x) {
+      set.add(x);
+      const arr = [...set].slice(-1000);
+      try { localStorage.setItem(GH_SEEN, JSON.stringify(arr)); } catch (_) {}
+    },
+  };
+})();
+const drop = createDrop({
+  cfg: () => ghCfg,
+  myId: me.id,
+  seen: ghSeen,
+  onFrame: (bytes) => receive(bytes, 'gh'),
+  onError: (e) => { if (e !== ghErr) { ghErr = e; renderDevices(); renderGh(); } },
+});
+
+function setGh(cfg) {
+  ghCfg = cfg;
+  try { if (cfg) localStorage.setItem(GH_STORE, `${cfg.repo}:${cfg.token}`); else localStorage.removeItem(GH_STORE); } catch (_) {}
+  ghErr = '';
+  if (cfg && key) drop.start(key.room); else drop.stop();
+  renderDevices();
+  renderGh();
+}
+
+const ghOn = () => !!ghCfg && !!key;
+
+async function ghFrame(type, payload) {
+  const bytes = await seal(type, '', payload);
+  if (!bytes) throw new Error('комната сменилась');
+  return drop.put(bytes);
+}
+const ghJson = (obj) => ghFrame(T_JSON, te.encode(JSON.stringify({ ...obj, from: me.name, n: ++sigN })));
 
 // ---------------------------------------------------------------- комната на воркере
 
@@ -298,6 +346,13 @@ function onMessage(from, m, via) {
     if (known && m.ask) sig(from, hello());
     return;
   }
+  if (via === 'gh' && !peers.has(from)) {
+    // из ящика на GitHub: отправитель может быть давно не на связи — устройство не заводим
+    const ghost = { id: from, name: String(m.from || 'Устройство').slice(0, 60) };
+    if (m.t === 'text' && typeof m.text === 'string') addText(m.text, ghost.name, false, via);
+    else if (m.t === 'file') startIncoming(ghost, m, via);
+    return;
+  }
   const p = peers.get(from) || (m.t === 'bye' ? null : peerFor(from));
   if (!p) return;
   p.heard = Date.now();
@@ -378,26 +433,67 @@ function sendJson(p, obj, via) {
   return sig(p.id, obj, p);
 }
 
+// Куда слать: всем напрямую или через ретранслятор, если все устройства так достижимы; иначе — через
+// ящик на GitHub (его заберут все, в том числе те, кого сейчас не видно); без GitHub — кому получится.
+const reachable = (p) => direct(p) || (wsUp() && p.relay !== false);
+function route() {
+  const list = [...peers.values()];
+  if (list.length && list.every(reachable)) return 'live';
+  if (ghOn()) return 'gh';
+  return list.some(reachable) ? 'live' : '';
+}
+const NO_ROUTE = 'Нет связи с другими устройствами. Откройте ссылку на другом устройстве или включите запасной путь через GitHub.';
+
 function sendText(text) {
   text = String(text || '');
   if (!text.trim()) return false;
-  if (!peers.size) { toast('Сначала откройте ссылку на другом устройстве'); return false; }
-  for (const p of peers.values()) sendJson(p, { t: 'text', text }, direct(p) ? 'p2p' : 'relay');
+  const r = route();
+  if (!r) { toast(NO_ROUTE); return false; }
+  if (r === 'gh') {
+    ghJson({ t: 'text', text }).then(() => toast('Текст в ящике на GitHub'), (e) => toast('GitHub: ' + e.message));
+    addText(text, 'Вы', true, 'gh');
+    return true;
+  }
+  for (const p of peers.values()) if (reachable(p)) sendJson(p, { t: 'text', text }, direct(p) ? 'p2p' : 'relay');
   addText(text, 'Вы', true);
   return true;
+}
+
+async function ghSendFile(f, id, item) {
+  setVia(item, 'gh');
+  item.via = 'gh';
+  try {
+    await ghJson({ t: 'file', id, name: f.name || 'файл', size: f.size, mime: f.type || '' });
+    let seq = 0;
+    for (let off = 0; off < f.size; off += GH_PART) {
+      if (item.cancel) return;
+      const data = new Uint8Array(await f.slice(off, off + GH_PART).arrayBuffer());
+      const head = new Uint8Array(8 + data.length);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(0, id); dv.setUint32(4, seq++);
+      head.set(data, 8);
+      await ghFrame(T_CHUNK, head);
+      setProgress(item, Math.min(f.size, off + data.length) / Math.max(1, f.size));
+    }
+    finishItem(item, 'в ящике на GitHub: заберёт другое устройство');
+  } catch (e) {
+    failItem(item, 'GitHub: ' + e.message);
+  }
 }
 
 let transferId = 0;
 function sendFiles(files) {
   files = [...files].filter((f) => f && f.size >= 0);
   if (!files.length) return;
-  if (!peers.size) { toast('Сначала откройте ссылку на другом устройстве'); return; }
+  const r = route();
+  if (!r) { toast(NO_ROUTE); return; }
   for (const f of files) {
     const id = ++transferId;
     const item = addFile({ name: f.name || 'файл', size: f.size, mime: f.type, who: 'Вы', mine: true });
     item.tid = id;
     showReady(item, f);
-    const targets = [...peers.values()];
+    if (r === 'gh') { ghSendFile(f, id, item); continue; }
+    const targets = [...peers.values()].filter(reachable);
     const progress = new Map(targets.map((p) => [p.id, 0]));
     item.cancel = false;
     const update = () => setProgress(item, Math.min(...progress.values()) / Math.max(1, f.size));
@@ -590,7 +686,7 @@ function setProgress(item, frac) {
 
 function setVia(item, via) {
   const v = item.el.querySelector('.via');
-  if (v) v.textContent = via === 'p2p' ? 'напрямую' : via === 'mqtt' ? 'через брокер' : 'через ретранслятор';
+  if (v) v.textContent = via === 'p2p' ? 'напрямую' : via === 'mqtt' ? 'через брокер' : via === 'gh' ? 'через GitHub' : 'через ретранслятор';
 }
 
 function finishItem(item, text) {
@@ -678,11 +774,20 @@ function renderDevices() {
     d.innerHTML = '<i></i>';
     d.append('Нет связи с сервером, переподключаюсь…');
     box.append(d);
-  } else if (!peers.size) {
+  } else if (!peers.size && !ghCfg) {
     const d = document.createElement('span');
     d.className = 'dev wait';
     d.innerHTML = '<i></i>';
     d.append('Жду другое устройство');
+    box.append(d);
+  }
+  if (ghCfg) {
+    const d = document.createElement('span');
+    d.className = 'dev ' + (ghErr ? 'off' : 'p2p');
+    d.innerHTML = '<i></i>';
+    const sm = document.createElement('small');
+    sm.textContent = ghErr || 'работает и без связи между устройствами';
+    d.append('Ящик на GitHub ', sm);
     box.append(d);
   }
   for (const p of peers.values()) {
@@ -709,13 +814,16 @@ async function enter(c) {
   brokers = [];
   seen.clear();
   for (const p of [...peers.values()]) dropPeer(p);
+  drop.stop();
   code = c;
   key = await deriveRoom(code);
+  if (ghCfg) drop.start(key.room);
   history.replaceState(null, '', '#' + code);
   const link = location.origin + location.pathname + '#' + code;
   $('link').value = link;
   $('code').textContent = prettyCode(code);
   $('qr').innerHTML = qrSvg(link);
+  renderGh();
   pairOpen = null;
   const topic = 'bufer/' + key.room;
   brokers = BROKERS.map((url) => broker(url, topic, (bytes) => receive(bytes, 'mqtt'), () => {
@@ -796,7 +904,18 @@ addEventListener('drop', (e) => {
   if (e.dataTransfer?.files?.length) sendFiles(e.dataTransfer.files);
 });
 
+// Ссылка с настройкой GitHub: #<код>&g=<владелец/репозиторий>:<токен> — запомнить и убрать из адреса.
+function takeGhFromHash() {
+  const m = /[#&]g=([^&#\s]+)/.exec(location.hash);
+  if (!m) return;
+  const cfg = parseGh(decodeURIComponent(m[1]));
+  if (cfg) { setGh(cfg); toast('Запасной путь через GitHub включён'); }
+  const c = parseCode(location.hash);
+  history.replaceState(null, '', c ? '#' + c : location.pathname); // токен в адресе не оставлять
+}
+
 addEventListener('hashchange', () => {
+  takeGhFromHash();
   const c = parseCode(location.hash);
   if (c && c !== code) { bye(); enter(c); }
 });
@@ -817,4 +936,42 @@ document.addEventListener('click', () => {
   if (window.Notification && Notification.permission === 'default' && peers.size) Notification.requestPermission().catch(() => {});
 }, { once: true });
 
+// ---------------------------------------------------------------- настройка GitHub
+
+function ghLink() {
+  return `${location.origin}${location.pathname}#${code}&g=${ghCfg.repo}:${ghCfg.token}`;
+}
+
+function renderGh() {
+  const on = !!ghCfg;
+  $('ghBtn').textContent = on ? 'GitHub ✓' : 'GitHub';
+  $('ghShare').classList.toggle('hidden', !on || !code);
+  $('ghForm').classList.toggle('hidden', on);
+  $('ghStatus').textContent = on ? `Включено: ${ghCfg.repo}.${ghErr ? ' ' + ghErr : ''}` : '';
+  if (on && code) { try { $('ghQr').innerHTML = qrSvg(ghLink()); } catch (_) { $('ghQr').textContent = ''; } }
+}
+
+$('ghBtn').onclick = () => { $('ghPanel').classList.toggle('hidden'); renderGh(); };
+$('ghForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const cfg = parseGh(`${$('ghRepo').value.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/$/, '')}:${$('ghToken').value.trim()}`);
+  if (!cfg) { $('ghStatus').textContent = 'Нужны репозиторий вида владелец/имя и токен.'; return; }
+  $('ghStatus').textContent = 'Проверяю…';
+  const old = ghCfg;
+  ghCfg = cfg;
+  try {
+    const r = await drop.check();
+    $('ghToken').value = '';
+    setGh(cfg);
+    toast(r === 'ok' ? 'GitHub подключён' : 'GitHub подключён: ' + r.slice(4));
+  } catch (err) {
+    ghCfg = old;
+    $('ghStatus').textContent = 'Не вышло: ' + err.message;
+  }
+};
+$('ghCopy').onclick = () => copyText(ghLink());
+$('ghOff').onclick = () => { setGh(null); toast('GitHub отключён на этом устройстве'); };
+
+takeGhFromHash();
+renderGh();
 enter(parseCode(location.hash) || newCode());

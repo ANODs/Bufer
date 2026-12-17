@@ -8,14 +8,23 @@
 // Протокол и шифрование — как у страницы (public/app.js): ключ AES-GCM из кода комнаты, воркер
 // и брокеры видят только шум.
 //
+// Если ни напрямую, ни через ретранслятор не выходит (например, без VPN), всё идёт через почтовый
+// ящик на GitHub (public/gh.js): зашифрованные файлы в приватном репозитории, удаляются, как только
+// их забрали. Настройка: из ссылки (#код&g=владелец/репо:токен), из BUFER_GH (владелец/репо:токен)
+// или сама — токен из `gh auth token` и репозиторий <логин>/bufer-drop, если он есть.
+//
 // Переменные: BUFER_DIR — куда сохранять полученные файлы (по умолчанию ~/Downloads/Bufer),
-// BUFER_RELAY — другой ретранслятор, BUFER_SITE — адрес страницы для ссылок.
+// BUFER_RELAY — другой ретранслятор, BUFER_SITE — адрес страницы для ссылок, BUFER_GH.
 
 import { webcrypto as crypto } from 'node:crypto';
 import { promises as fs, createWriteStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { execFile } from 'node:child_process';
+
+// Ящик на GitHub — тот же модуль, что у страницы (public/gh.js); в расширении он лежит рядом.
+const { createDrop, parseGh } = await import('./gh.js').catch(() => import('../public/gh.js'));
 
 const VERSION = '0.1.0';
 const SITE = (process.env.BUFER_SITE || 'https://bufer.timoshkin.dev/').replace(/\/?$/, '/');
@@ -25,6 +34,7 @@ const DIR = process.env.BUFER_DIR || path.join(os.homedir(), 'Downloads', 'Bufer
 const CHUNK = 192 * 1024;
 const WS_HIGH = 2 * 1024 * 1024;
 const T_JSON = 1, T_CHUNK = 2;
+const GH_PART = 8 * 1024 * 1024;
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -45,7 +55,7 @@ const newCode = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) =>
 function parseCode(text) {
   const s = String(text || '').trim();
   const m = /#([^#\s]+)$/.exec(s);
-  const c = (m ? m[1] : s).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const c = (m ? m[1] : s).split('&')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
   return c.length >= 8 ? c.slice(0, 32) : '';
 }
 
@@ -129,25 +139,65 @@ let rxChain = Promise.resolve();
 function receive(bytes, via) {
   const k = key;
   rxChain = rxChain.then(async () => {
-    if (k !== key || bytes.length < 12 + 18 + 16) return;
+    if (k !== key || bytes.length < 12 + 18 + 16) return false;
     let plain;
     try {
       plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: te.encode('bufer') }, k.aes, bytes.subarray(12)));
-    } catch (_) { return; }
-    if (plain[0] !== 1) return;
+    } catch (_) { return false; }
+    if (plain[0] !== 1) return false;
     const from = hex(plain.subarray(2, 10)), to = plain.subarray(10, 18);
-    if (from === me.id) return;
-    if (to.some((x) => x) && hex(to) !== me.id) return;
+    if (from === me.id) return false;
+    if (to.some((x) => x) && hex(to) !== me.id) return false;
     const payload = plain.subarray(18);
     if (plain[1] === T_JSON) {
       let m;
-      try { m = JSON.parse(td.decode(payload)); } catch (_) { return; }
-      if (m && fresh(from, m.n)) await onMessage(from, m);
-    } else if (plain[1] === T_CHUNK && via === 'ws') {
+      try { m = JSON.parse(td.decode(payload)); } catch (_) { return false; }
+      if (m && fresh(from, m.n)) await onMessage(from, m, via);
+    } else if (plain[1] === T_CHUNK && (via === 'ws' || via === 'gh')) {
       await onChunk(from, payload);
     }
-  }).catch((e) => log('приём:', e && e.message));
+    return true;
+  }).catch((e) => { log('приём:', e && e.message); return false; });
+  return rxChain;
 }
+
+// ---------------------------------------------------------------- ящик на GitHub
+
+let ghCfg = null, ghErr = '';
+const ghSeenSet = new Set();
+const mailbox = createDrop({
+  cfg: () => ghCfg,
+  myId: me.id,
+  seen: { has: (x) => ghSeenSet.has(x), add: (x) => ghSeenSet.add(x) },
+  onFrame: (bytes) => receive(bytes, 'gh'),
+  onError: (e) => { ghErr = e; },
+});
+
+const run = (cmd, args) => new Promise((res) => execFile(cmd, args, { timeout: 5000 }, (err, out) => res(err ? '' : String(out).trim())));
+
+// Свой gh на этом компьютере: токен оттуда, репозиторий <логин>/bufer-drop, если он есть.
+async function ghAuto() {
+  if (process.env.BUFER_GH) return parseGh(process.env.BUFER_GH);
+  let token = '';
+  for (const bin of ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh']) { token = await run(bin, ['auth', 'token']); if (token) break; }
+  if (!token) return null;
+  try {
+    const h = { Authorization: `Bearer ${token}` };
+    const user = await (await fetch('https://api.github.com/user', { headers: h })).json();
+    if (!user.login) return null;
+    const repo = `${user.login}/bufer-drop`;
+    const r = await fetch(`https://api.github.com/repos/${repo}`, { headers: h });
+    return r.ok ? { repo, token } : null;
+  } catch (_) { return null; }
+}
+const ghOn = () => !!ghCfg && !!key;
+
+async function ghFrame(type, payload) {
+  const bytes = await seal(type, '', payload);
+  if (!bytes) throw new Error('комната сменилась');
+  return mailbox.put(bytes);
+}
+const ghJson = (obj) => ghFrame(T_JSON, te.encode(JSON.stringify({ ...obj, from: me.name, n: ++sigN })));
 
 // ---------------------------------------------------------------- сеть
 
@@ -244,13 +294,18 @@ async function leave() {
   for (const b of brokers) b.close();
   brokers = [];
   peers.clear(); seen.clear(); incoming.clear();
+  await mailbox.flush().catch(() => {});
+  mailbox.stop();
   key = null; code = '';
 }
 
-async function join(c) {
+async function join(c, gh) {
   await leave();
   code = c;
   key = await deriveRoom(code);
+  if (gh) ghCfg = gh;
+  else if (!ghCfg) ghCfg = await ghAuto();
+  if (ghCfg) mailbox.start(key.room);
   const topic = 'bufer/' + key.room;
   brokers = BROKERS.map((url) => broker(url, topic, (bytes) => receive(bytes, 'mqtt'), () => sig('', hello({ ask: true }))));
   wsOpen();
@@ -261,17 +316,23 @@ const link = () => SITE + '#' + code;
 
 // ---------------------------------------------------------------- сообщения
 
-async function onMessage(from, m) {
+async function onMessage(from, m, via) {
   if (typeof m.t !== 'string') return;
   let p = peers.get(from);
+  if (via === 'gh' && !p) {
+    // из ящика на GitHub: отправитель мог давно уйти — в устройства не записываем
+    p = { id: from, name: String(m.from || 'Устройство').slice(0, 60), ghost: true };
+    if (m.t !== 'text' && m.t !== 'file' && m.t !== 'cancel') return;
+  }
   if (m.t === 'bye') { peers.delete(from); return; }
   if (!p) {
+    if (m.t !== 'hello' && m.t !== 'text' && m.t !== 'file') return;
     p = { id: from, name: String(m.name || 'Устройство').slice(0, 60), heard: Date.now() };
     peers.set(from, p);
     sig(from, hello());
     log('в комнате:', p.name);
   }
-  p.heard = Date.now();
+  if (!p.ghost) p.heard = Date.now();
   if (m.t === 'hello') {
     p.relay = m.relay !== false;
     if (m.name) p.name = String(m.name).slice(0, 60);
@@ -380,6 +441,30 @@ async function sendFile(file, to) {
   return { name, size: st.size, results };
 }
 
+// Через ящик на GitHub: всем в комнате, в том числе тем, кто откроет её позже.
+async function ghSendFile(file) {
+  const st = await fs.stat(file);
+  if (!st.isFile()) throw new Error('Это не файл: ' + file);
+  const name = path.basename(file);
+  const id = ++transferId;
+  await ghJson({ t: 'file', id, name, size: st.size, mime: mimeOf(name) });
+  const fh = await fs.open(file, 'r');
+  try {
+    let seq = 0;
+    for (let off = 0; off < st.size; off += GH_PART) {
+      const n = Math.min(GH_PART, st.size - off);
+      const head = new Uint8Array(8 + n);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(0, id); dv.setUint32(4, seq++);
+      await fh.read(head, 8, n, off);
+      await ghFrame(T_CHUNK, head);
+    }
+  } finally { await fh.close(); }
+  return { name, size: st.size };
+}
+
+const reachable = (p) => wsUp() && p.relay !== false;
+
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', html: 'text/html', zip: 'application/zip', mp4: 'video/mp4', mp3: 'audio/mpeg' };
 const mimeOf = (name) => MIME[(path.extname(name).slice(1) || '').toLowerCase()] || '';
 
@@ -441,7 +526,8 @@ function status() {
   lines.push(code ? `Комната: ${link()}` : 'Не в комнате: вызовите join.');
   if (code) {
     lines.push(`Ретранслятор: ${wsUp() ? 'на связи' : 'недоступен'}; брокеры: ${brokers.filter((b) => b.ready).length} из ${brokers.length}.`);
-    lines.push(peers.size ? 'Устройства: ' + [...peers.values()].map((p) => p.name).join(', ') : 'Устройств пока нет: откройте ссылку на другом компьютере.');
+    lines.push(peers.size ? 'Устройства: ' + [...peers.values()].map((p) => p.name).join(', ') : 'Устройств пока не видно: откройте ссылку на другом компьютере.');
+    lines.push(ghCfg ? `Ящик на GitHub (${ghCfg.repo}): ${ghErr || 'включён'} — работает, даже если устройства не видят друг друга.` : 'Ящика на GitHub нет: без связи между устройствами передать не выйдет.');
   }
   return lines.join('\n');
 }
@@ -452,7 +538,8 @@ async function call(name, a = {}) {
     case 'join': {
       const c = a.link ? parseCode(a.link) : newCode();
       if (!c) throw new Error('Это не похоже на ссылку или код комнаты Буфера.');
-      await join(c);
+      const g = /[#&]g=([^&#\s]+)/.exec(String(a.link || ''));
+      await join(c, g ? parseGh(decodeURIComponent(g[1])) : null);
       await sleep(1500); // дать устройствам в комнате отозваться
       return `${status()}\n\nОткройте ссылку на другом компьютере в браузере — и можно слать файлы (send_file) и текст (send_text). Полученное — inbox. Файлы сохраняются в ${DIR}.`;
     }
@@ -463,14 +550,24 @@ async function call(name, a = {}) {
     case 'send_file': {
       if (!code) throw new Error('Сначала join.');
       const file = path.resolve(String(a.path || '').replace(/^~(?=$|\/)/, os.homedir()));
-      await waitPeers(clamp(a.wait_seconds, 120, 20));
+      await waitPeers(clamp(a.wait_seconds, 120, ghOn() ? 5 : 20));
+      const live = targets(a.to).filter(reachable);
+      if (ghOn() && (!live.length || live.length < peers.size)) {
+        const r = await ghSendFile(file);
+        return `${r.name} (${fmtSize(r.size)}): в ящике на GitHub — его заберёт открытая страница этой комнаты (и удалит из ящика).`;
+      }
       if (!targets(a.to).length) throw new Error(peers.size ? `Нет устройства «${a.to}». ${status()}` : `В комнате никого. ${status()}`);
       const r = await sendFile(file, a.to);
       return `${r.name} (${fmtSize(r.size)}):\n` + r.results.join('\n');
     }
     case 'send_text': {
       if (!code) throw new Error('Сначала join.');
-      await waitPeers(clamp(a.wait_seconds, 120, 20));
+      await waitPeers(clamp(a.wait_seconds, 120, ghOn() ? 5 : 20));
+      const live = targets(a.to).filter(reachable);
+      if (ghOn() && (!live.length || live.length < peers.size)) {
+        await ghJson({ t: 'text', text: String(a.text) });
+        return 'Текст в ящике на GitHub: его заберёт открытая страница этой комнаты.';
+      }
       const list = targets(a.to);
       if (!list.length) throw new Error(`Некому отправить. ${status()}`);
       for (const p of list) await sig(p.id, { t: 'text', text: String(a.text) }, p);

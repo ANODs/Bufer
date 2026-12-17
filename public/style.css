@@ -41,6 +41,18 @@ main { max-width: 860px; margin: 0 auto; padding: 22px max(16px, env(safe-area-i
 .link-row input { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13.5px; }
 .code-row b { font-family: ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em; }
 
+.ghp { padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; }
+.ghp h2 { margin: 0; font-size: 19px; }
+.ghp p { margin: 0; font-size: 14.5px; }
+.ghp ol { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.ghp a { color: #8ab4ff; }
+.gh-form { display: flex; flex-direction: column; gap: 12px; }
+.gh-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.gh-row input { flex: 1 1 200px; min-width: 0; height: 42px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, .12); background: rgba(0, 0, 0, .35); padding: 0 14px; outline: none; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13.5px; }
+.gh-status:empty { display: none; }
+.gh-share { display: flex; gap: 22px; align-items: center; }
+.gh-share .qr { width: 170px; height: 170px; }
+.gh-share .link-row { flex-wrap: wrap; }
 .compose { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .compose textarea { width: 100%; resize: vertical; min-height: 84px; max-height: 50vh; border: 0; outline: none; background: transparent; padding: 6px 8px; font-size: 16px; }
 .compose-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -86,4 +98,6 @@ main { max-width: 860px; margin: 0 auto; padding: 22px max(16px, env(safe-area-i
   .join-row { flex-wrap: wrap; }
   .join-row input { flex-basis: 100%; }
   .hint { display: none; }
+  #ghBtn { height: 36px; padding: 0 14px; font-size: 14px; }
+  .gh-share { flex-direction: column; align-items: flex-start; }
 }

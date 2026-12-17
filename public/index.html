@@ -5,16 +5,17 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#000000">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://bufer.timoshkin-timofey.workers.dev ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: https://api.github.com wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://bufer.timoshkin-timofey.workers.dev ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Буфер</title>
 <meta name="description" content="Временный буфер обмена между вашими устройствами: текст и файлы напрямую, без хранения.">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <header class="top">
   <div class="brand"><span class="logo"></span>Буфер</div>
   <div class="devices" id="devices"></div>
+  <button class="ghost" id="ghBtn" type="button">GitHub</button>
   <button class="ghost" id="pairBtn" type="button">Подключить устройство</button>
 </header>
 
@@ -39,6 +40,34 @@
     </div>
   </section>
 
+  <section class="ghp glass hidden" id="ghPanel">
+    <h2>Запасной путь через GitHub</h2>
+    <p class="muted">Когда устройства не видят друг друга (например, без VPN), текст и файлы идут через ваш приватный репозиторий на GitHub: зашифрованные ключом комнаты, они лежат там, пока другое устройство их не заберёт, и сразу удаляются. Устройствам не нужно быть в сети одновременно: отправили с компьютера, открыли комнату на телефоне позже — получили.</p>
+    <form class="gh-form" id="ghForm">
+      <ol class="muted">
+        <li>Создайте приватный репозиторий (например, <b>bufer-drop</b>).</li>
+        <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Создайте токен</a>: Repository access → Only select repositories → этот репозиторий; Permissions → Contents → Read and write.</li>
+        <li>Вставьте сюда. На остальные устройства — QR-кодом, вводить заново не нужно.</li>
+      </ol>
+      <div class="gh-row">
+        <input id="ghRepo" placeholder="владелец/репозиторий" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input id="ghToken" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false">
+        <button class="main" type="submit">Подключить</button>
+      </div>
+    </form>
+    <p class="gh-status muted" id="ghStatus"></p>
+    <div class="gh-share hidden" id="ghShare">
+      <div class="qr" id="ghQr"></div>
+      <div class="pair-text">
+        <p>Отсканируйте на другом устройстве: откроется эта комната, и GitHub там включится сам. В коде токен — не показывайте его посторонним.</p>
+        <div class="link-row">
+          <button class="ghost" id="ghCopy" type="button">Скопировать ссылку с токеном</button>
+          <button class="ghost" id="ghOff" type="button">Отключить на этом устройстве</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="compose glass" id="compose">
     <textarea id="text" rows="3" placeholder="Текст, ссылка или файл: вставьте (⌘V / Ctrl+V) или перетащите сюда"></textarea>
     <div class="compose-row">
@@ -56,6 +85,6 @@
 
 <div class="drop" id="drop"><div>Отпустите, чтобы отправить</div></div>
 <div class="toast" id="toast"></div>
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=3"></script>
 </body>
 </html>

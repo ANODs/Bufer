@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 rm -rf bundle bufer.mcpb
 mkdir -p bundle/server
 cp manifest.json icon.png bundle/
-cp bufer-mcp.mjs bundle/server/
+cp bufer-mcp.mjs ../public/gh.js bundle/server/
 (cd bundle && zip -qr ../bufer.mcpb .)
 rm -rf bundle
 echo "mcp/bufer.mcpb"
