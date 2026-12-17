@@ -1,12 +1,11 @@
-# Буфер — временный буфер обмена между устройствами. Выкладка: npx wrangler deploy
-# Страница — статические файлы из public/, комнаты — Durable Object (src/worker.js).
+# Буфер — ретранслятор и комнаты (Durable Object, src/worker.js). Выкладка: npx wrangler deploy
 name = "bufer"
 main = "src/worker.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
 preview_urls = false
-# свой домен: Cloudflare сам заводит запись DNS и сертификат
-routes = [{ pattern = "bufer.timoshkin.dev", custom_domain = true }]
+# Страница живёт на GitHub Pages (bufer.timoshkin.dev, запись DNS без прокси Cloudflare, чтобы
+# открывалась, даже если Cloudflare режут). Воркер — ретранслятор на workers.dev и копия страницы там же.
 
 [assets]
 directory = "./public"

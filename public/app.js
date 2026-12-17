@@ -1,13 +1,20 @@
 // Буфер — временный буфер обмена между устройствами.
 //
-// Комната — 16 знаков после # в ссылке. Из них выводятся имя комнаты на воркере и ключ AES-GCM,
-// а сама строка на сервер не уходит (часть после # браузер не отправляет). Устройства встречаются
-// в комнате (WebSocket к Durable Object, src/worker.js), договариваются о прямом соединении WebRTC
-// и шлют текст и файлы по каналу данных. Не вышло напрямую — то же самое идёт через комнату:
-// каждое сообщение запечатано ключом комнаты, воркер передаёт его дальше, ничего не храня.
+// Комната — 16 знаков после # в ссылке. Из них выводятся имя комнаты и ключ AES-GCM, а сама строка
+// никуда не уходит (часть после # браузер не отправляет). Устройства находят друг друга через
+// публичные MQTT-брокеры и через комнату на воркере (src/worker.js, Durable Object), договариваются
+// о прямом соединении WebRTC и шлют текст и файлы по каналу данных. Не вышло напрямую — то же самое
+// идёт через комнату на воркере. Каждое сообщение запечатано ключом комнаты: брокеры и воркер видят
+// только шум. Страница лежит на GitHub Pages, так что открывается, даже если Cloudflare режут:
+// тогда работает прямой путь, а без ретранслятора.
 
 import { qrSvg } from './qr.js';
 
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+// Ретранслятор: свой адрес, если страницу отдаёт сам воркер (локально, workers.dev), иначе воркер на workers.dev.
+const RELAY = /^(localhost|127\.0\.0\.1)(:\d+)?$|\.workers\.dev$/.test(location.host)
+  ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host
+  : 'wss://bufer.timoshkin-timofey.workers.dev';
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 const DIRECT_WAIT = 9000;       // столько ждём прямого соединения, потом считаем, что идём через ретранслятор
 const DC_CHUNK = 60 * 1024;     // кусок файла по прямому каналу (Safari не любит больше 64 КБ)
@@ -66,13 +73,13 @@ const me = { id: hex(crypto.getRandomValues(new Uint8Array(8))), name: deviceNam
 let code = '', key = null, ws = null, wsRetry = 0, wsTimer = 0, pingTimer = 0, gen = 0;
 const peers = new Map(); // id → { id, name, pc, dc, heard, born, cands, path }
 
-// ---------------------------------------------------------------- комната на воркере
+// ---------------------------------------------------------------- шифрование
 
-let sendChain = Promise.resolve();
-function wsSend(type, to, payload) {
-  const s = ws, k = key;
-  if (!s || s.readyState !== WebSocket.OPEN || !k) return Promise.resolve(false);
-  const p = sendChain.then(async () => {
+// Кадр: iv(12) | AES-GCM(1, тип, от(8), кому(8), данные). Одинаковый для брокеров и воркера.
+let sealChain = Promise.resolve();
+function seal(type, to, payload) {
+  const k = key;
+  const p = sealChain.then(async () => {
     const plain = new Uint8Array(18 + payload.length);
     plain[0] = 1; plain[1] = type;
     plain.set(idBytes(me.id), 2);
@@ -82,24 +89,61 @@ function wsSend(type, to, payload) {
     const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode('bufer') }, k.aes, plain));
     const out = new Uint8Array(12 + ct.length);
     out.set(iv); out.set(ct, 12);
-    if (s.readyState !== WebSocket.OPEN) return false;
-    s.send(out);
-    return true;
-  }).catch(() => false);
-  sendChain = p;
+    return k === key ? out : null;
+  }).catch(() => null);
+  sealChain = p;
   return p;
 }
-const wsJson = (to, obj) => wsSend(T_JSON, to, te.encode(JSON.stringify(obj)));
+
+const wsUp = () => !!ws && ws.readyState === WebSocket.OPEN;
+const online = () => wsUp() || brokers.some((b) => b.ready);
+
+// Кусок файла — только через воркер.
+async function wsSend(type, to, payload) {
+  const s = ws;
+  if (!wsUp()) return false;
+  const bytes = await seal(type, to, payload);
+  if (!bytes || s !== ws || s.readyState !== WebSocket.OPEN) return false;
+  s.send(bytes);
+  return true;
+}
+
+// Сообщение комнаты. Служебные (hello, sdp, ice, bye) идут и через брокеры, и через воркер: дойдёт
+// хоть каким-то путём, повторы отсеиваются по номеру. Данные (data) — через воркер, а без него —
+// через брокеры, если влезают.
+let sigN = 0;
+async function sig(to, obj, data) {
+  if (!key) return false;
+  const body = te.encode(JSON.stringify({ ...obj, n: ++sigN }));
+  const bytes = await seal(T_JSON, to, body);
+  if (!bytes) return false;
+  let sent = false;
+  if (wsUp()) { ws.send(bytes); sent = true; }
+  if ((!data || !sent) && bytes.length < 120 * 1024) for (const b of brokers) if (b.ready) { b.publish(bytes); sent = true; }
+  return sent;
+}
+
+const seen = new Map(); // отправитель → { top, set }
+function fresh(from, num) {
+  if (!Number.isSafeInteger(num) || num < 1) return false;
+  let s = seen.get(from);
+  if (!s) { s = { top: 0, set: new Set() }; seen.set(from, s); }
+  if (num <= s.top - 2048 || s.set.has(num)) return false;
+  s.set.add(num);
+  if (num > s.top) s.top = num;
+  if (s.set.size > 4096) for (const x of s.set) if (x <= s.top - 2048) s.set.delete(x);
+  return true;
+}
 
 let rxChain = Promise.resolve();
-function wsReceive(bytes) {
+function receive(bytes, via) {
   const k = key;
   rxChain = rxChain.then(async () => {
     if (k !== key || bytes.length < 12 + 18 + 16) return;
     let plain;
     try {
       plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: te.encode('bufer') }, k.aes, bytes.subarray(12)));
-    } catch (_) { return; }
+    } catch (_) { return; } // чужое или испорченное
     if (plain[0] !== 1) return;
     const from = hex(plain.subarray(2, 10)), to = plain.subarray(10, 18);
     if (from === me.id) return;
@@ -108,41 +152,120 @@ function wsReceive(bytes) {
     if (plain[1] === T_JSON) {
       let m;
       try { m = JSON.parse(td.decode(payload)); } catch (_) { return; }
-      onMessage(from, m, 'relay');
-    } else if (plain[1] === T_CHUNK) {
+      if (!m || !fresh(from, m.n)) return;
+      onMessage(from, m, via === 'ws' ? 'relay' : 'mqtt');
+    } else if (plain[1] === T_CHUNK && via === 'ws') {
       onChunk(from, payload);
     }
   }).catch((e) => console.warn('Буфер:', e));
 }
 
+// ---------------------------------------------------------------- комната на воркере
+
 function wsOpen() {
   const mine = gen;
-  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  const s = new WebSocket(proto + location.host + '/r/' + key.room);
+  let s;
+  try { s = new WebSocket(RELAY + '/r/' + key.room); } catch (_) { return; }
   ws = s;
   s.binaryType = 'arraybuffer';
   s.onopen = () => {
     wsRetry = 0;
-    wsJson('', { t: 'hello', name: me.name, ask: true });
+    sig('', { t: 'hello', name: me.name, ask: true });
     renderDevices();
   };
-  s.onmessage = (e) => { if (typeof e.data !== 'string') wsReceive(new Uint8Array(e.data)); };
+  s.onmessage = (e) => { if (typeof e.data !== 'string') receive(new Uint8Array(e.data), 'ws'); };
   s.onclose = () => {
     if (ws !== s || mine !== gen) return;
     renderDevices();
-    wsTimer = setTimeout(wsOpen, Math.min(10000, 600 * 2 ** wsRetry++));
+    wsTimer = setTimeout(wsOpen, Math.min(15000, 800 * 2 ** wsRetry++));
   };
+}
+
+// ---------------------------------------------------------------- брокеры MQTT
+// MQTT 3.1.1 поверх WebSocket: CONNECT, SUBSCRIBE и PUBLISH с QoS 0 (как у Звонилки).
+
+let brokers = [];
+
+function mqttPacket(first, parts) {
+  const n = parts.reduce((s, p) => s + p.length, 0);
+  const len = [];
+  let x = n;
+  do { let b = x % 128; x = Math.floor(x / 128); if (x > 0) b |= 128; len.push(b); } while (x > 0);
+  const out = new Uint8Array(1 + len.length + n);
+  out[0] = first;
+  out.set(len, 1);
+  let o = 1 + len.length;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+function mqttStr(s) {
+  const b = te.encode(s);
+  return Uint8Array.of(b.length >> 8, b.length & 255, ...b);
+}
+
+function broker(url, topic, onPayload, onReady) {
+  const b = { ready: false, closed: false };
+  let sock = null, ping = 0, retry = 0, timer = 0;
+  const again = () => { if (!b.closed) timer = setTimeout(open, Math.min(15000, 800 * 2 ** retry++)); };
+  function open() {
+    if (b.closed) return;
+    let s;
+    try { s = new WebSocket(url, ['mqtt']); } catch (_) { return again(); }
+    sock = s;
+    s.binaryType = 'arraybuffer';
+    let buf = new Uint8Array(0), drop = 0;
+    s.onopen = () => {
+      s.send(mqttPacket(0x10, [mqttStr('MQTT'), Uint8Array.of(4, 2, 0, 60), mqttStr('bf-' + hex(crypto.getRandomValues(new Uint8Array(6))))]));
+      ping = setInterval(() => s.readyState === WebSocket.OPEN && s.send(Uint8Array.of(0xc0, 0)), 30000);
+    };
+    s.onmessage = (ev) => {
+      let add = new Uint8Array(ev.data);
+      if (drop > 0) { const d = Math.min(drop, add.length); drop -= d; add = add.subarray(d); if (!add.length) return; }
+      const joined = new Uint8Array(buf.length + add.length);
+      joined.set(buf); joined.set(add, buf.length);
+      buf = joined;
+      for (;;) {
+        let i = 1, n = 0, mult = 1;
+        for (; i < buf.length && i <= 4; i++) { n += (buf[i] & 127) * mult; mult *= 128; if (!(buf[i] & 128)) break; }
+        if (i >= buf.length) return;
+        const total = i + 1 + n;
+        if (n > 1 << 18) { // в публичную тему может написать кто угодно: лишнее пропускаем
+          if (buf.length >= total) { buf = buf.slice(total); continue; }
+          drop = total - buf.length; buf = new Uint8Array(0); return;
+        }
+        if (buf.length < total) return;
+        const type = buf[0] >> 4, qos = (buf[0] >> 1) & 3, body = buf.subarray(i + 1, total);
+        buf = buf.slice(total);
+        if (type === 2 && body[1] === 0) s.send(mqttPacket(0x82, [Uint8Array.of(0, 1), mqttStr(topic), Uint8Array.of(0)]));
+        else if (type === 9) { b.ready = true; retry = 0; onReady(); }
+        else if (type === 3 && body.length >= 2) {
+          const tl = (body[0] << 8) | body[1];
+          if (td.decode(body.subarray(2, 2 + tl)) === topic) onPayload(body.slice(2 + tl + (qos ? 2 : 0)));
+        }
+      }
+    };
+    s.onclose = () => { if (sock !== s) return; b.ready = false; clearInterval(ping); renderDevices(); again(); };
+  }
+  b.publish = (bytes) => { if (b.ready && sock && sock.readyState === WebSocket.OPEN) sock.send(mqttPacket(0x30, [mqttStr(topic), bytes])); };
+  b.close = () => {
+    b.closed = true; b.ready = false;
+    clearTimeout(timer); clearInterval(ping);
+    if (sock) { sock.onclose = null; try { sock.close(); } catch (_) {} }
+  };
+  open();
+  return b;
 }
 
 // ---------------------------------------------------------------- устройства
 
-function peerFor(id, name) {
+function peerFor(id, name, noRtc) {
   let p = peers.get(id);
   if (p) { if (name) p.name = String(name).slice(0, 60); return p; }
-  p = { id, name: String(name || 'Устройство').slice(0, 60), pc: null, dc: null, heard: Date.now(), born: Date.now(), cands: [], transfers: 0 };
+  p = { id, name: String(name || 'Устройство').slice(0, 60), pc: null, dc: null, heard: Date.now(), born: Date.now(), cands: [], noRtc: !!noRtc };
   peers.set(id, p);
-  wsJson(id, { t: 'hello', name: me.name });
-  if (me.id < id) startRtc(p, true);
+  sig(id, { t: 'hello', name: me.name });
+  if (me.id < id && !p.noRtc) startRtc(p, true);
   setTimeout(renderDevices, DIRECT_WAIT + 50);
   toast(`Подключилось: ${p.name}`);
   renderDevices();
@@ -150,7 +273,7 @@ function peerFor(id, name) {
 }
 
 const direct = (p) => !!p.dc && p.dc.readyState === 'open';
-const pathOf = (p) => (direct(p) ? 'p2p' : Date.now() - p.born < DIRECT_WAIT && !p.rtcFailed ? 'wait' : 'relay');
+const pathOf = (p) => (direct(p) ? 'p2p' : !p.noRtc && Date.now() - p.born < DIRECT_WAIT && !p.rtcFailed ? 'wait' : wsUp() ? 'relay' : 'off');
 
 function dropPeer(p) {
   peers.delete(p.id);
@@ -164,9 +287,9 @@ function onMessage(from, m, via) {
   if (!m || typeof m.t !== 'string') return;
   if (m.t === 'hello') {
     const known = peers.has(from);
-    const p = peerFor(from, m.name);
+    const p = peerFor(from, m.name, m.rtc === false);
     p.heard = Date.now();
-    if (known && m.ask) wsJson(from, { t: 'hello', name: me.name });
+    if (known && m.ask) sig(from, { t: 'hello', name: me.name });
     return;
   }
   const p = peers.get(from) || (m.t === 'bye' ? null : peerFor(from));
@@ -189,13 +312,13 @@ function startRtc(p, offerer) {
   const pc = new RTCPeerConnection({ iceServers: ICE });
   p.pc = pc;
   p.rtcFailed = false;
-  pc.onicecandidate = (e) => { if (e.candidate) wsJson(p.id, { t: 'ice', c: e.candidate.toJSON() }); };
+  pc.onicecandidate = (e) => { if (e.candidate) sig(p.id, { t: 'ice', c: e.candidate.toJSON() }); };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'failed') { p.rtcFailed = true; renderDevices(); }
   };
   if (offerer) {
     setupDc(p, pc.createDataChannel('bufer', { ordered: true }));
-    pc.createOffer().then((o) => pc.setLocalDescription(o)).then(() => wsJson(p.id, { t: 'sdp', d: pc.localDescription.toJSON() })).catch(() => {});
+    pc.createOffer().then((o) => pc.setLocalDescription(o)).then(() => sig(p.id, { t: 'sdp', d: pc.localDescription.toJSON() })).catch(() => {});
   } else {
     pc.ondatachannel = (e) => setupDc(p, e.channel);
   }
@@ -228,7 +351,7 @@ async function onSdp(p, d) {
       startRtc(p, false);
       await p.pc.setRemoteDescription(d);
       await p.pc.setLocalDescription(await p.pc.createAnswer());
-      wsJson(p.id, { t: 'sdp', d: p.pc.localDescription.toJSON() });
+      sig(p.id, { t: 'sdp', d: p.pc.localDescription.toJSON() });
     } else if (p.pc && p.pc.signalingState === 'have-local-offer') {
       await p.pc.setRemoteDescription(d);
     }
@@ -246,7 +369,7 @@ function onIce(p, c) {
 
 function sendJson(p, obj, via) {
   if (via === 'p2p' && direct(p)) { try { p.dc.send(JSON.stringify(obj)); return Promise.resolve(true); } catch (_) {} }
-  return wsJson(p.id, obj);
+  return sig(p.id, obj, true);
 }
 
 function sendText(text) {
@@ -456,7 +579,7 @@ function setProgress(item, frac) {
 
 function setVia(item, via) {
   const v = item.el.querySelector('.via');
-  if (v) v.textContent = via === 'p2p' ? 'напрямую' : 'через ретранслятор';
+  if (v) v.textContent = via === 'p2p' ? 'напрямую' : via === 'mqtt' ? 'через брокер' : 'через ретранслятор';
 }
 
 function finishItem(item, text) {
@@ -538,7 +661,7 @@ let pairOpen = null; // null — решает число устройств
 function renderDevices() {
   const box = $('devices');
   box.textContent = '';
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  if (!online()) {
     const d = document.createElement('span');
     d.className = 'dev off';
     d.innerHTML = '<i></i>';
@@ -557,7 +680,7 @@ function renderDevices() {
     d.className = 'dev ' + path;
     d.innerHTML = '<i></i>';
     const s = document.createElement('small');
-    s.textContent = path === 'p2p' ? 'напрямую' : path === 'relay' ? 'через ретранслятор' : 'соединяюсь…';
+    s.textContent = path === 'p2p' ? 'напрямую' : path === 'relay' ? 'через ретранслятор' : path === 'off' ? (brokers.some((b) => b.ready) ? 'только текст: напрямую не вышло, ретранслятор недоступен' : 'нет пути') : 'соединяюсь…';
     d.append(p.name, ' ', s);
     box.append(d);
   }
@@ -571,6 +694,9 @@ async function enter(c) {
   gen++;
   clearTimeout(wsTimer);
   if (ws) { try { ws.onclose = null; ws.close(); } catch (_) {} ws = null; }
+  for (const b of brokers) b.close();
+  brokers = [];
+  seen.clear();
   for (const p of [...peers.values()]) dropPeer(p);
   code = c;
   key = await deriveRoom(code);
@@ -580,13 +706,18 @@ async function enter(c) {
   $('code').textContent = prettyCode(code);
   $('qr').innerHTML = qrSvg(link);
   pairOpen = null;
+  const topic = 'bufer/' + key.room;
+  brokers = BROKERS.map((url) => broker(url, topic, (bytes) => receive(bytes, 'mqtt'), () => {
+    sig('', { t: 'hello', name: me.name, ask: true });
+    renderDevices();
+  }));
   wsOpen();
   renderDevices();
 }
 
 function bye() {
-  if (ws && ws.readyState === WebSocket.OPEN) for (const p of peers.values()) if (direct(p)) try { p.dc.send(JSON.stringify({ t: 'bye' })); } catch (_) {}
-  wsJson('', { t: 'bye' });
+  for (const p of peers.values()) if (direct(p)) try { p.dc.send(JSON.stringify({ t: 'bye' })); } catch (_) {}
+  sig('', { t: 'bye' });
 }
 
 // ---------------------------------------------------------------- события страницы
@@ -662,10 +793,10 @@ addEventListener('pagehide', bye);
 
 // поддержание связи, перекличка и уборка пропавших
 setInterval(() => {
-  if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send('ping'); } catch (_) {} }
+  if (wsUp()) { try { ws.send('ping'); } catch (_) {} }
 }, 25000);
 setInterval(() => {
-  wsJson('', { t: 'hello', name: me.name });
+  sig('', { t: 'hello', name: me.name });
   const now = Date.now();
   for (const p of [...peers.values()]) if (!direct(p) && now - p.heard > 50000) dropPeer(p);
   renderDevices();

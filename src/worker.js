@@ -37,7 +37,7 @@ export class Room extends DurableObject {
 }
 
 function originAllowed(origin, env, host) {
-  if (!origin) return false;
+  if (!origin) return true; // не браузер (агент, MCP): ему подделывать нечего, ключа у воркера всё равно нет
   try { if (new URL(origin).host === host) return true; } catch (_) { return false; } // страница с того же адреса
   const list = (env.ORIGINS || '').split(/\s+/).filter(Boolean);
   if (list.includes(origin)) return true;
