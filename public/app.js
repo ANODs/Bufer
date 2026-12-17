@@ -111,14 +111,18 @@ async function wsSend(type, to, payload) {
 // Сообщение комнаты. Служебные (hello, sdp, ice, bye) идут и через брокеры, и через воркер: дойдёт
 // хоть каким-то путём, повторы отсеиваются по номеру. Данные (data) — через воркер, а без него —
 // через брокеры, если влезают.
+// hello: кто я и на связи ли с ретранслятором (relay) — по нему другие решают, куда слать данные.
+const hello = (extra) => ({ t: 'hello', name: me.name, relay: wsUp(), ...extra });
+
 let sigN = 0;
+// data — получатель (данные, а не служебное): через воркер, если на нём оба, иначе через брокеры.
 async function sig(to, obj, data) {
   if (!key) return false;
   const body = te.encode(JSON.stringify({ ...obj, n: ++sigN }));
   const bytes = await seal(T_JSON, to, body);
   if (!bytes) return false;
   let sent = false;
-  if (wsUp()) { ws.send(bytes); sent = true; }
+  if (wsUp() && (!data || data.relay !== false)) { ws.send(bytes); sent = true; }
   if ((!data || !sent) && bytes.length < 120 * 1024) for (const b of brokers) if (b.ready) { b.publish(bytes); sent = true; }
   return sent;
 }
@@ -170,12 +174,13 @@ function wsOpen() {
   s.binaryType = 'arraybuffer';
   s.onopen = () => {
     wsRetry = 0;
-    sig('', { t: 'hello', name: me.name, ask: true });
+    sig('', hello({ ask: true }));
     renderDevices();
   };
   s.onmessage = (e) => { if (typeof e.data !== 'string') receive(new Uint8Array(e.data), 'ws'); };
   s.onclose = () => {
     if (ws !== s || mine !== gen) return;
+    sig('', hello()); // через брокеры: «меня на воркере нет»
     renderDevices();
     wsTimer = setTimeout(wsOpen, Math.min(15000, 800 * 2 ** wsRetry++));
   };
@@ -264,7 +269,7 @@ function peerFor(id, name, noRtc) {
   if (p) { if (name) p.name = String(name).slice(0, 60); return p; }
   p = { id, name: String(name || 'Устройство').slice(0, 60), pc: null, dc: null, heard: Date.now(), born: Date.now(), cands: [], noRtc: !!noRtc };
   peers.set(id, p);
-  sig(id, { t: 'hello', name: me.name });
+  sig(id, hello());
   if (me.id < id && !p.noRtc) startRtc(p, true);
   setTimeout(renderDevices, DIRECT_WAIT + 50);
   toast(`Подключилось: ${p.name}`);
@@ -289,7 +294,8 @@ function onMessage(from, m, via) {
     const known = peers.has(from);
     const p = peerFor(from, m.name, m.rtc === false);
     p.heard = Date.now();
-    if (known && m.ask) sig(from, { t: 'hello', name: me.name });
+    p.relay = m.relay !== false;
+    if (known && m.ask) sig(from, hello());
     return;
   }
   const p = peers.get(from) || (m.t === 'bye' ? null : peerFor(from));
@@ -369,7 +375,7 @@ function onIce(p, c) {
 
 function sendJson(p, obj, via) {
   if (via === 'p2p' && direct(p)) { try { p.dc.send(JSON.stringify(obj)); return Promise.resolve(true); } catch (_) {} }
-  return sig(p.id, obj, true);
+  return sig(p.id, obj, p);
 }
 
 function sendText(text) {
@@ -407,6 +413,11 @@ function sendFiles(files) {
 
 async function sendFileTo(p, f, id, item, onProgress) {
   const via = direct(p) ? 'p2p' : 'relay';
+  if (via === 'relay') {
+    // получатель ещё не подключился к ретранслятору — подождать
+    for (let i = 0; i < 75 && (!wsUp() || p.relay === false) && !direct(p); i++) await sleep(200);
+    if (!direct(p) && (!wsUp() || p.relay === false)) return false;
+  }
   item.via = via;
   setVia(item, via);
   const ok = await sendJson(p, { t: 'file', id, name: f.name || 'файл', size: f.size, mime: f.type || '' }, via);
@@ -708,7 +719,7 @@ async function enter(c) {
   pairOpen = null;
   const topic = 'bufer/' + key.room;
   brokers = BROKERS.map((url) => broker(url, topic, (bytes) => receive(bytes, 'mqtt'), () => {
-    sig('', { t: 'hello', name: me.name, ask: true });
+    sig('', hello({ ask: true }));
     renderDevices();
   }));
   wsOpen();
@@ -796,7 +807,7 @@ setInterval(() => {
   if (wsUp()) { try { ws.send('ping'); } catch (_) {} }
 }, 25000);
 setInterval(() => {
-  sig('', { t: 'hello', name: me.name });
+  sig('', hello());
   const now = Date.now();
   for (const p of [...peers.values()]) if (!direct(p) && now - p.heard > 50000) dropPeer(p);
   renderDevices();

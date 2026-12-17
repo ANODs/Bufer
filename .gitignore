@@ -1,3 +1,4 @@
 node_modules/
 .wrangler/
 .dev.vars
+mcp/bufer.mcpb

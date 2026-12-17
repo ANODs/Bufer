@@ -1,0 +1,36 @@
+{
+  "manifest_version": "0.3",
+  "name": "bufer",
+  "display_name": "Буфер — обмен файлами между компьютерами",
+  "version": "0.1.0",
+  "description": "Отправлять файлы и текст на другой компьютер и получать оттуда через временный буфер bufer.timoshkin.dev: войти в комнату по ссылке, открыть её там в браузере (самому или через RDC), слать и принимать.",
+  "long_description": "Буфер — временный буфер обмена между устройствами. Агент входит в комнату по ссылке или создаёт новую; на другом компьютере ссылку открывают в браузере — человек или сам агент через RDC. Дальше файлы и текст идут через ретранслятор Cloudflare со сквозным шифрованием ключом из ссылки; ничего не хранится. Полученные файлы сохраняются в ~/Downloads/Bufer.",
+  "author": { "name": "Timoshkin Timofey", "url": "https://github.com/ANODs" },
+  "repository": { "type": "git", "url": "https://github.com/ANODs/Bufer" },
+  "homepage": "https://bufer.timoshkin.dev",
+  "license": "Apache-2.0",
+  "keywords": ["clipboard", "file-transfer", "files", "rdc"],
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/bufer-mcp.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/bufer-mcp.mjs"],
+      "env": {}
+    }
+  },
+  "tools": [
+    { "name": "join", "description": "Войти в комнату Буфера по ссылке или коду, или создать новую" },
+    { "name": "devices", "description": "Устройства в комнате" },
+    { "name": "send_file", "description": "Отправить файл на устройства в комнате" },
+    { "name": "send_text", "description": "Отправить текст на устройства в комнате" },
+    { "name": "inbox", "description": "Полученные тексты и файлы" },
+    { "name": "leave", "description": "Выйти из комнаты" }
+  ],
+  "compatibility": {
+    "claude_desktop": ">=1.0.0",
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": { "node": ">=22.0.0" }
+  }
+}
